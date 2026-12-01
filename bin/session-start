@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# The cloud session's start (SessionStart hook; also on a resume): pull the
+# projects and footage from Google Drive, start the director, and put its
+# pages on your tailnet so the phone opens them. What it prints goes to
+# Claude, who tells you the address. Only in a cloud session; it never
+# fails the session.
+#
+# Env (the cloud environment): RCLONE_CONFIG_GDRIVE_TOKEN (bin/drive),
+# TS_AUTHKEY (a Tailscale auth key, reusable + ephemeral), TS_HOSTNAME
+# (default reminiscor-cloud), COMFY_API_KEY (paid generations).
+set -uo pipefail
+[ "${CLAUDE_CODE_REMOTE:-}" = true ] || exit 0
+
+ROOT=/opt/reminiscor
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export REMINISCOR_DIRECTOR_PROGRAM="${REMINISCOR_DIRECTOR_PROGRAM:-$ROOT/program}"
+export REMINISCOR_DIRECTOR_HOME="${REMINISCOR_DIRECTOR_HOME:-$ROOT/data}"
+export PATH="$ROOT/bin:$PATH"
+port="${REMINISCOR_APP_PORT:-8765}"
+director="$ROOT/bin/reminiscor-director"
+ts_dir="$ROOT/tailscale"
+ts() { tailscale --socket="$ts_dir/tailscaled.sock" "$@"; }
+
+if [ ! -x "$director" ]; then
+    echo "The cloud environment has no setup script: paste cloud/setup.sh of seedance_director into the environment settings, then start a new session."
+    exit 0
+fi
+
+"$here/bin/drive" pull 2>&1 | tail -n 6
+
+"$director" start >/dev/null 2>&1
+case $? in
+    0) echo "director: running ($("$director" status 2>/dev/null | head -1))" ;;
+    3) echo "director: not started, its licence is not accepted yet. Show the creator \`$director --license\`; only on their yes run \`$director --accept-license start\`, then this script again ($here/bin/session-start) for the phone address." ;;
+    *) echo "director: did not start; run \`$director start\` to see why" ;;
+esac
+
+if [ -z "${TS_AUTHKEY:-}" ]; then
+    echo "phone: no TS_AUTHKEY in the cloud environment, so the pages are only on this machine"
+    exit 0
+fi
+mkdir -p "$ts_dir"
+if ! ts status >/dev/null 2>&1; then
+    # Userspace networking: no TUN device or root needed. State in memory,
+    # as the node is ephemeral and the machine is new each time.
+    setsid nohup tailscaled --tun=userspace-networking --state=mem: --socket="$ts_dir/tailscaled.sock" \
+        >"$ts_dir/tailscaled.log" 2>&1 </dev/null &
+    for _ in $(seq 40); do [ -S "$ts_dir/tailscaled.sock" ] && break; sleep 0.25; done
+    if ! ts up --auth-key="$TS_AUTHKEY" --hostname="${TS_HOSTNAME:-reminiscor-cloud}" --timeout=60s >"$ts_dir/up.log" 2>&1; then
+        echo "phone: Tailscale did not connect; see $ts_dir/up.log and $ts_dir/tailscaled.log"
+        exit 0
+    fi
+fi
+# Plain HTTP inside the tailnet (WireGuard encrypts it): no certificate to enable.
+ts serve --bg --http=80 "http://127.0.0.1:$port" >"$ts_dir/serve.log" 2>&1 \
+    || { echo "phone: tailscale serve failed; see $ts_dir/serve.log"; exit 0; }
+name=$(ts status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null)
+echo "phone: the director's pages are at http://${name:-${TS_HOSTNAME:-reminiscor-cloud}}/projects (Tailscale on the phone, same tailnet). In every link the program prints, put this address in place of http://127.0.0.1:$port."
+exit 0
