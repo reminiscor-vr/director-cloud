@@ -22,7 +22,7 @@ ts_dir="$ROOT/tailscale"
 ts() { tailscale --socket="$ts_dir/tailscaled.sock" "$@"; }
 
 if [ ! -x "$director" ]; then
-    echo "The cloud environment has no setup script: paste cloud/setup.sh of seedance_director into the environment settings, then start a new session."
+    echo "The cloud environment has no setup script: paste setup.sh of this repo into the environment settings, then start a new session."
     exit 0
 fi
 
